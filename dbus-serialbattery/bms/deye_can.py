@@ -11,7 +11,17 @@
 # InternCAN by Psynosaur https://github.com/Psynosaur/esphome-deye-bms
 #
 # By asmcc@github
-# Version 0.2
+# Version 0.3
+#
+# CHANGELOG:
+# - Version 0.3 (2026-11-09):
+#   * Fixed TypeError in reset_balance_bits() by adding default value byte_data=None
+#   * Changed intercan_bus.recv timeout from 1.0s to 0s (non-blocking) to prevent polling delays
+#     when specific cell voltage frames are missing on InternCAN
+# - Version 0.2 (2025-11-25):
+#   * Balance bits reset and status handling
+# - Version 0.1:
+#   * Initial implementation
 
 from __future__ import absolute_import, division, print_function, unicode_literals
 from battery import Battery, Cell
@@ -313,7 +323,7 @@ class Deye_Can(Battery):
                 # set cell balancing status. True, if cell is balancing
                 self.cells[ii].balance = False if bat_balance_data & self.BITMASK[ii] == 0 else True
 
-    def reset_balance_bits(self, byte_data):
+    def reset_balance_bits(self, byte_data=None):
         # reset balancing bits
         self.balance_fet = 0
         if self.init_done is True:
@@ -583,7 +593,7 @@ class Deye_Can(Battery):
                         # This measure avoids delays in the main loop during the message pulling on the INTERCAN device, if no messages are receiving
                         # In such a case, each recv call takes approximately 1 second and results in a total delay of 100 seconds for the main loop
                         intercan_last_recv = messages_to_read
-                        intercan_msg = self.intercan_bus.recv(1)
+                        intercan_msg = self.intercan_bus.recv(0)
 
                 if intercan_msg is None:
                     if self.intercan_timeout is False:
