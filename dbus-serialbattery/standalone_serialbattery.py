@@ -314,12 +314,14 @@ class standalone_serialbattery:
                 vcan: Virtual CAN interface for testing
                 """
                 from bms.daly_can import Daly_Can
+                from bms.deye_can import Deye_Can
                 from bms.jkbms_can import Jkbms_Can
                 from bms.ubms_can import Ubms_Can
 
                 # only try CAN BMS on CAN port
                 self.supported_bms_types = [
                     {"bms": Daly_Can},
+                    {"bms": Deye_Can},
                     {"bms": Jkbms_Can},
                     {"bms": Ubms_Can},
                 ]

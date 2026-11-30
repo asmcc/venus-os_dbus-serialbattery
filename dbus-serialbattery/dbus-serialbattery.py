@@ -478,6 +478,7 @@ def main():
         vcan: Virtual CAN interface for testing
         """
         from bms.daly_can import Daly_Can
+        from bms.deye_can import Deye_Can
         from bms.jkbms_can import Jkbms_Can
         from bms.lltjbd_can import LltJbd_Can
         from bms.rv_c_can import RV_C_Can
@@ -486,6 +487,7 @@ def main():
         # only try CAN BMS on CAN port
         supported_bms_types = [
             {"bms": Daly_Can},
+            {"bms": Deye_Can},
             {"bms": Jkbms_Can},
             {"bms": LltJbd_Can},
             {"bms": RV_C_Can},
