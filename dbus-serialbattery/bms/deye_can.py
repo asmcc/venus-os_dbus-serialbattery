@@ -11,9 +11,14 @@
 # InternCAN by Psynosaur https://github.com/Psynosaur/esphome-deye-bms
 #
 # By asmcc@github
-# Version 0.3
+# Version 0.4
 #
 # CHANGELOG:
+# - Version 0.4 (2026-11-09):
+#   * Fixed log flapping between "No CAN Message on INTERCAN received" and "received again"
+#     by decoupling INTERCAN bus timeout from non-blocking recv(0) using last_intercan_msg_time
+#   * Enhanced test_connection() robustness on cold start by adding time.sleep(1) between
+#     attempts and increasing nn_test from 5 to 10
 # - Version 0.3 (2026-11-09):
 #   * Fixed TypeError in reset_balance_bits() by adding default value byte_data=None
 #   * Changed intercan_bus.recv timeout from 1.0s to 0s (non-blocking) to prevent polling delays
@@ -45,6 +50,7 @@ class Deye_Can(Battery):
         self.intercan_bus = False  # INTERCAN bus
         self.intercan_timeout = False  # Timeout occurred on INTERCAN bus
         self.intercan_timeout_count = 0  # Counter for achieved timeouts on INTERCAN bus
+        self.last_intercan_msg_time = time.time()  # Timer for last received message on INTERCAN bus
         self.intercan_port = ""  # INTERCAN bus interface
         self.cell_count = 1  # initial number of cells
         self.poll_interval = 1000  # polling interval to read CAN messages in milliseconds
@@ -186,7 +192,7 @@ class Deye_Can(Battery):
             if result is True:
                 # Try to establish the CAN communications with the battery and read the first data
                 ii_test = 1
-                nn_test = 5  # Number of attempts
+                nn_test = 10  # Number of attempts (increased to allow up to 10 seconds during cold boot)
                 while ii_test <= nn_test:
                     logger.info("Receiving data from the battery over CAN. Attempt " + str(ii_test) + " of " + str(nn_test))
                     result = self.refresh_data()
@@ -194,6 +200,7 @@ class Deye_Can(Battery):
                     if result is True and self.init_done is True:
                         logger.info("Connection test successfully completed")
                         return result
+                    time.sleep(1)  # Wait 1 second before next attempt if initialisation is not yet completed
                     ii_test += 1
         except Exception:
             (
@@ -547,6 +554,7 @@ class Deye_Can(Battery):
                 logger.debug(f"bustype: {self.CAN_BUS_TYPE}, channel: {self.intercan_port}, bitrate: {self.baud_rate}")
                 self.intercan_timeout = False
                 self.intercan_timeout_count = 0
+                self.last_intercan_msg_time = time.time()
             except can.CanError as e:
                 logger.error(e)
             if self.intercan_bus is None:
@@ -573,6 +581,13 @@ class Deye_Can(Battery):
                 self.cell_voltages_intercan = False  # reset cell voltages active flag after timeout
                 logger.warning("Timeout occurred when receiving cell voltages over INTERCAN. Switch to PCSCAN fallback and to simulated values")
 
+            # INTERCAN bus overall timeout check (evaluates whether any message arrived within 10 seconds)
+            if self.intercan_bus and ((time.time() - self.last_intercan_msg_time) > 10.0) and self.intercan_timeout is False:
+                self.intercan_timeout = True
+                logger.warning("No CAN Message on INTERCAN received")  # log it only once if no frames arrive for 10s
+                if self.high_low_intercan is False or self.cell_voltages_intercan is False:
+                    logger.warning("PCSCAN fallback and simulated values are used to replace missing values from INTERCAN")
+
             messages_to_read = self.MESSAGES_TO_READ  # counter for received CAN messages (common for both PCSCAN and INTERCAN)
             intercan_last_recv = self.MESSAGES_TO_READ  # special counter storage for INTERCAN messages
             while messages_to_read > 0:
@@ -582,34 +597,20 @@ class Deye_Can(Battery):
                     if self.pcscan_timeout is False:
                         logger.warning("No CAN Message on PCSCAN received")  # log it only first time, if timeout occurs
                     self.pcscan_timeout = True
+                    return False  # return immediately if PCSCAN bus has no messages (prevents delay)
                 elif self.pcscan_timeout is True:
                     self.pcscan_timeout = False
                     logger.info("CAN Message on PCSCAN received again")  # info log, if PCSCAN messages are available again
 
                 intercan_msg = None
-                if self.intercan_timeout_count < self.INTERCAN_TIMEOUT:
-                    if self.intercan_timeout_count == 0 or intercan_last_recv - messages_to_read >= self.INTERCAN_SKIPED_RECVS:
-                        # Receive INTERCAN message only if no issues were detected before or a defined number of messages was skiped already
-                        # This measure avoids delays in the main loop during the message pulling on the INTERCAN device, if no messages are receiving
-                        # In such a case, each recv call takes approximately 1 second and results in a total delay of 100 seconds for the main loop
-                        intercan_last_recv = messages_to_read
-                        intercan_msg = self.intercan_bus.recv(0)
+                if self.intercan_bus:
+                    intercan_msg = self.intercan_bus.recv(0)  # non-blocking receive on INTERCAN
 
-                if intercan_msg is None:
-                    if self.intercan_timeout is False:
-                        logger.warning("No CAN Message on INTERCAN received")  # log it only first time, if timeout occurs
-                        if self.high_low_intercan is False or self.cell_voltages_intercan is False:
-                            logger.warning("PCSCAN fallback and simulated values are used to replace missing values from INTERCAN")
-                    self.intercan_timeout = True
-                    if self.intercan_timeout_count < self.INTERCAN_TIMEOUT:
-                        self.intercan_timeout_count += 1
-                        if self.intercan_timeout_count == self.INTERCAN_TIMEOUT:
-                            logger.warning("INTERCAN interface will no longer be polled for new messages until you restart the service")
-                            logger.warning("PCSCAN fallback and simulated values are used to replace missing values from INTERCAN")
-                elif self.intercan_timeout is True:
-                    self.intercan_timeout = False
-                    self.intercan_timeout_count = 0
-                    logger.info("CAN Message on INTERCAN received again")  # info log, if INTERCAN messages are available again
+                if intercan_msg is not None:
+                    self.last_intercan_msg_time = time.time()  # update timestamp of last received INTERCAN message
+                    if self.intercan_timeout is True:
+                        self.intercan_timeout = False  # reset timeout flag
+                        logger.info("CAN Message on INTERCAN received again")  # info log, if INTERCAN messages are available again
 
                 if self.pcscan_timeout is True and self.intercan_timeout is True:
                     # return without decoding of messages, if both PCSCAN and INTERCAN achieved timeout
