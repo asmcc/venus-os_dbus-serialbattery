@@ -11,9 +11,14 @@
 # InternCAN by Psynosaur https://github.com/Psynosaur/esphome-deye-bms
 #
 # By asmcc@github
-# Version 0.5
+# Version 0.6
 #
 # CHANGELOG:
+# - Version 0.6 (2026-11-14):
+#   * Converted InterCAN wakeup from continuous 1 Hz pinging to self-healing on-demand:
+#     Frame 0x18A2FF80 is sent ONLY when cell voltages are missing (cold start or disconnected cable).
+#     While cell voltages stream, transmission stops completely (0 Hz) to avoid flooding BMS mailboxes.
+#     If disconnected, probe interval is throttled to 60s (5s during startup) for self-healing.
 # - Version 0.5 (2026-11-09):
 #   * Added autonomous InterCAN keepalive/wakeup (0x18A2FF80, DLC 1, Data [0x01]) to trigger
 #     cyclic broadcast of cell voltages (0x0400-0x0403) and min/max telemetry (0x0209) without PC software
@@ -533,25 +538,31 @@ class Deye_Can(Battery):
 
     def send_intercan_keepalive(self) -> None:
         """
-        Send periodic wakeup/keepalive message (0x18A2FF80, DLC 1, Data [0x01])
-        to InterCAN bus to activate and maintain cyclic telemetry broadcasting
-        (cell voltages 0x0400-0x0403, min/max 0x0209) by the DEYE BMS.
+        Send wakeup message (0x18A2FF80, DLC 1, Data [0x01]) on InterCAN to
+        activate telemetry broadcasting (cell voltages 0x0400-0x0403, min/max 0x0209)
+        by the DEYE BMS.
 
-        Safeguards:
-        1. Immediately returns if InterCAN interface is not available (standalone PCSCAN mode).
-        2. If InterCAN is in timeout (no traffic / cable disconnected), throttle probe to 10s.
-        3. Never blocks or throws exceptions to protect PCSCAN polling loop.
+        Self-healing on-demand logic:
+        1. Standalone PCSCAN mode guard: Return immediately if InterCAN is unavailable.
+        2. Inactive during normal operation: While cell voltages stream (self.cell_voltages_intercan is True),
+           DO NOT send anything (0 Hz) to avoid flooding or overflowing BMS CAN mailboxes.
+        3. Self-healing probe: When cell voltages are missing (cold start or disconnected cable),
+           probe gently (5s interval during initial boot / first 30s; 60s interval during persistent disconnect).
+        4. When reconnected, the battery receives the probe, resumes streaming, and sending stops immediately.
         """
-        # Guard 1: Do nothing if InterCAN interface is not configured or disabled
+        # Guard 1: Return immediately if InterCAN interface is not configured or disabled
         if not self.intercan_available or not self.intercan_bus:
             return
 
-        now = time.time()
-        # Guard 2: If InterCAN has timed out (no incoming frames for >10s), probe only every 10s
-        # When traffic is active, maintain regular 1.0s keepalive
-        interval = 10.0 if self.intercan_timeout else 1.0
+        # Guard 2: If cell voltages are actively streaming, send NOTHING (0 Hz)
+        if self.cell_voltages_intercan is True:
+            return
 
-        if (now - self.last_intercan_keepalive_time) >= interval:
+        now = time.time()
+        # Probe interval: 5s during initial boot (first 30s), 60s during persistent disconnect
+        probe_interval = 5.0 if self.last_intercan_keepalive_time == 0.0 or (now - self.cell_voltages_time) < 30.0 else 60.0
+
+        if (now - self.last_intercan_keepalive_time) >= probe_interval:
             try:
                 # 29-bit extended CAN frame: ID=0x18A2FF80, DLC=1, Data=[0x01]
                 msg = can.Message(
@@ -561,18 +572,18 @@ class Deye_Can(Battery):
                 )
                 self.intercan_bus.send(msg, timeout=0.1)
                 self.last_intercan_keepalive_time = now
+                logger.info("InterCAN wakeup pulse sent (cell voltages missing)")
             except can.CanError as e:
                 # Catch CAN hardware / buffer errors gracefully without interrupting PCSCAN
-                logger.debug(f"InterCAN keepalive send failed: {e}")
+                logger.debug(f"InterCAN wakeup send failed: {e}")
             except Exception as e:
-                logger.debug(f"Unexpected error sending InterCAN keepalive: {e}")
+                logger.debug(f"Unexpected error sending InterCAN wakeup: {e}")
 
     def read_data_deye_CAN(self):
         # read CAN data
         bms_check = 0  # value to check if all needed BMS data received over PCSCAN is available
         bat_check = 0  # value to check if all needed BATTERY data received over PCSCAN is available
         intercan_check = 0  # value to check if all needed data received over INTERCAN is available
-        mean_cell_volt_available = False  # mean cell voltage is calculated based on min and max cell voltage
 
         if self.pcscan_bus is False:
             logger.debug("PCSCAN bus init")
@@ -634,7 +645,6 @@ class Deye_Can(Battery):
                     logger.warning("PCSCAN fallback and simulated values are used to replace missing values from INTERCAN")
 
             messages_to_read = self.MESSAGES_TO_READ  # counter for received CAN messages (common for both PCSCAN and INTERCAN)
-            intercan_last_recv = self.MESSAGES_TO_READ  # special counter storage for INTERCAN messages
             while messages_to_read > 0:
                 # main while loop to pull/receive of CAN messages on both PCSCAN and INTERCAN (if available) and translate/convert these to according values
                 pcscan_msg = self.pcscan_bus.recv(1)  # receive PCSCAN message
@@ -728,7 +738,6 @@ class Deye_Can(Battery):
                             ) / 2  # calculate mean cell voltage based on min and max values
                             self.init_check |= self.BITMASK[2]
                             bms_check |= self.BITMASK[4]
-                            mean_cell_volt_available = True
                             if self.cell_voltages_intercan is False and self.init_done is True:
                                 self.simulate_cell_voltages()  # simulate cell voltages, if no cell voltages were received over INTERCAN
                         temperature_2 = unpack_from("<h", bytes([pcscan_msg.data[4], pcscan_msg.data[5]]))[0] / 10
@@ -749,11 +758,11 @@ class Deye_Can(Battery):
 
                     elif pcscan_msg.arbitration_id in self.CAN_FRAMES[self.BMS_MODULE_STAT]:
                         # Collected BMS status bits for all batteries
-                        bms_num_of_bat_in_operation = unpack_from("<B", bytes([pcscan_msg.data[0]]))[0]
-                        bms_num_of_bat_prohibited_charging = unpack_from("<B", bytes([pcscan_msg.data[1]]))[0]
-                        bms_num_of_bat_prohibited_discharging = unpack_from("<B", bytes([pcscan_msg.data[2]]))[0]
-                        bms_num_of_bat_com_disconnect = unpack_from("<B", bytes([pcscan_msg.data[3]]))[0]
-                        bms_num_of_bat_in_parallel = unpack_from("<B", bytes([pcscan_msg.data[4]]))[0]
+                        _bms_num_of_bat_in_operation = unpack_from("<B", bytes([pcscan_msg.data[0]]))[0]  # noqa: F841
+                        _bms_num_of_bat_prohibited_charging = unpack_from("<B", bytes([pcscan_msg.data[1]]))[0]  # noqa: F841
+                        _bms_num_of_bat_prohibited_discharging = unpack_from("<B", bytes([pcscan_msg.data[2]]))[0]  # noqa: F841
+                        _bms_num_of_bat_com_disconnect = unpack_from("<B", bytes([pcscan_msg.data[3]]))[0]  # noqa: F841
+                        _bms_num_of_bat_in_parallel = unpack_from("<B", bytes([pcscan_msg.data[4]]))[0]  # noqa: F841
                         bms_check |= self.BITMASK[7]
 
                     elif pcscan_msg.arbitration_id in self.CAN_FRAMES[self.BMS_ERR_WARN_ALM]:
@@ -778,11 +787,11 @@ class Deye_Can(Battery):
 
                     elif pcscan_msg.arbitration_id in self.CAN_FRAMES[self.BAT_SYS_STAT]:
                         # Individual operation mode, failure level, charge cycles, balancing status and system substate for each battery
-                        battery_operation_mode = unpack_from("<B", bytes([pcscan_msg.data[0]]))[0]
-                        battery_failure_level = unpack_from("<B", bytes([pcscan_msg.data[1]]))[0]
+                        _battery_operation_mode = unpack_from("<B", bytes([pcscan_msg.data[0]]))[0]  # noqa: F841
+                        _battery_failure_level = unpack_from("<B", bytes([pcscan_msg.data[1]]))[0]  # noqa: F841
                         self.history.charge_cycles = unpack_from("<H", bytes([pcscan_msg.data[2], pcscan_msg.data[3]]))[0]
                         battery_balancing_status = unpack_from(">H", bytes([pcscan_msg.data[4], pcscan_msg.data[5]]))[0]
-                        battery_system_substate = unpack_from("<B", bytes([pcscan_msg.data[6]]))[0]
+                        _battery_system_substate = unpack_from("<B", bytes([pcscan_msg.data[6]]))[0]  # noqa: F841
                         self.last_balance_status_time = time.time()
                         self.balance_status_active = True
                         self.to_balance_bits(battery_balancing_status)
@@ -847,7 +856,6 @@ class Deye_Can(Battery):
                         self.cell_min_voltage = unpack_from(">H", bytes([intercan_msg.data[3], intercan_msg.data[4]]))[0] / 1000
                         self.cell_min_no = unpack_from("<B", bytes([intercan_msg.data[5]]))[0]  # cell number for minimal cell voltage
                         self.cell_mid_voltage = (self.cell_min_voltage + self.cell_max_voltage) / 2  # calculate mean cell voltage based on min and max values
-                        mean_cell_volt_available = True
                         self.init_check |= self.BITMASK[2]
                         if self.cell_voltages_intercan is False and self.init_done is True:
                             self.simulate_cell_voltages()  # simulate cell voltages, if no cell voltages were received over INTERCAN
@@ -909,7 +917,8 @@ class Deye_Can(Battery):
                 if self.init_done is False and self.init_check & 255 == 255:
                     self.init_done = self.init_battery_cell_settings()  # init of battery cell settings after required values are received
                     logger.debug("self.init_done = %d", self.init_done)
-                # bitwise status for receiving of CAN messages on PCSCAN and INTERCAN and status the INITIALISATION. Each bit represents respectively one CAN message or one init condition
+                # bitwise status for receiving of CAN messages on PCSCAN and INTERCAN and status the INITIALISATION.
+                # Each bit represents respectively one CAN message or one init condition
                 logger.debug(
                     "messages_to_read = %d, bms_check = %s, bat_check = %s, intercan_check = %s, self.init_check = %s",
                     messages_to_read,
