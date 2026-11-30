@@ -11,7 +11,7 @@
 # InternCAN by Psynosaur https://github.com/Psynosaur/esphome-deye-bms
 #
 # By asmcc@github
-# Version 0.1
+# Version 0.2
 
 from __future__ import absolute_import, division, print_function, unicode_literals
 from battery import Battery, Cell
@@ -41,8 +41,8 @@ class Deye_Can(Battery):
         self.type = self.BATTERYTYPE  # battery type
         self.last_error_time = time.time()  # timer to reset error flag
         self.error_active = False  # error flag
-        self.last_fet_status_time = time.time()  # timer to reset fet status flag
-        self.fet_status_active = False  # fet status flag
+        self.last_balance_status_time = time.time()  # timer to reset balance status flag
+        self.balance_status_active = False  # balance status flag
         self.high_low_intercan_time = time.time()  # timer for highest and lowest cell voltages telegram over INTERCAN
         self.high_low_intercan = False  # flag for highest and lowest cell voltages telegram over INTERCAN
         self.cell_voltages_time = time.time()  # timer for cell voltages telegrams over INTERCAN
@@ -299,20 +299,8 @@ class Deye_Can(Battery):
                 self.cells.append(Cell(False))
         return True
 
-    def to_fet_bits(self, bat_mode_data, bat_balance_data):
-        # set fet and balancing bits
-        if bat_mode_data == 1:
-            # mode 1: charging
-            self.charge_fet = 1
-            self.discharge_fet = 0
-        elif bat_mode_data == 2:
-            # mode 2: discharging
-            self.charge_fet = 0
-            self.discharge_fet = 1
-        else:
-            # mode 0: idle
-            self.charge_fet = 0
-            self.discharge_fet = 0
+    def to_balance_bits(self, bat_balance_data):
+        # set balancing bits
         if bat_balance_data == 0:
             # no balancing
             self.balance_fet = 0
@@ -325,10 +313,8 @@ class Deye_Can(Battery):
                 # set cell balancing status. True, if cell is balancing
                 self.cells[ii].balance = False if bat_balance_data & self.BITMASK[ii] == 0 else True
 
-    def reset_fet_bits(self, byte_data):
-        # resset fet and balancing bits
-        self.charge_fet = 0
-        self.discharge_fet = 0
+    def reset_balance_bits(self, byte_data):
+        # reset balancing bits
         self.balance_fet = 0
         if self.init_done is True:
             # only if number of cells is known and cells are initialised
@@ -364,6 +350,17 @@ class Deye_Can(Battery):
         ) = unpack_from(">BBBBBBBB", bat_stat_data)
 
         logger.debug("bat_stat_fet = %s", "{:08b}".format(bat_stat_fet))
+
+        if bat_stat_fet & self.BITMASK[4]:
+            # Charge MOSFET
+            self.charge_fet = True
+        else:
+            self.charge_fet = False
+        if bat_stat_fet & self.BITMASK[5]:
+            # Discharge MOSFET
+            self.discharge_fet = True
+        else:
+            self.discharge_fet = False
 
         if bms_err4 & self.BITMASK[0] or bat_err4 & self.BITMASK[0]:
             # High cell voltage levels - Alarm
@@ -484,6 +481,9 @@ class Deye_Can(Battery):
             self.protection.internal_failure = 0
 
     def reset_protection_bits(self):
+        # reset charge and discharge fet bits
+        self.charge_fet = 0
+        self.discharge_fet = 0
         # reset protection bits
         self.protection.high_cell_voltage = 0
         self.protection.low_cell_voltage = 0
@@ -550,10 +550,10 @@ class Deye_Can(Battery):
                 logger.debug("Reseting error and warning bits after timeout")
                 self.reset_protection_bits()
 
-            if ((time.time() - self.last_fet_status_time) > self.ERROR_STATUS_TIMEOUT) and self.fet_status_active is True:
-                self.fet_status_active = False  # reset fet bits after timeout
+            if ((time.time() - self.last_balance_status_time) > self.ERROR_STATUS_TIMEOUT) and self.balance_status_active is True:
+                self.balance_status_active = False  # reset balance bits after timeout
                 logger.debug("Reseting MOSFET and status bits after timeout")
-                self.reset_fet_bits()
+                self.reset_balance_bits()
 
             if ((time.time() - self.high_low_intercan_time) > self.INTERCAN_VALUES_TIMEOUT) and self.high_low_intercan is True:
                 self.high_low_intercan = False  # reset highest and lowest cell voltages message over INTERCAN active flag after timeout
@@ -604,6 +604,9 @@ class Deye_Can(Battery):
                 if self.pcscan_timeout is True and self.intercan_timeout is True:
                     # return without decoding of messages, if both PCSCAN and INTERCAN achieved timeout
                     return False
+
+                #                if pcscan_msg is not None or intercan_msg is not None:
+                #                    messages_to_read -= 1
 
                 if pcscan_msg is not None:
                     messages_to_read -= 1
@@ -724,9 +727,9 @@ class Deye_Can(Battery):
                         self.history.charge_cycles = unpack_from("<H", bytes([pcscan_msg.data[2], pcscan_msg.data[3]]))[0]
                         battery_balancing_status = unpack_from(">H", bytes([pcscan_msg.data[4], pcscan_msg.data[5]]))[0]
                         battery_system_substate = unpack_from("<B", bytes([pcscan_msg.data[6]]))[0]
-                        self.last_fet_status_time = time.time()
-                        self.fet_status_active = True
-                        self.to_fet_bits(battery_operation_mode, battery_balancing_status)
+                        self.last_balance_status_time = time.time()
+                        self.balance_status_active = True
+                        self.to_balance_bits(battery_balancing_status)
                         self.init_check |= self.BITMASK[4]
                         bat_check |= self.BITMASK[1]
 
@@ -852,7 +855,8 @@ class Deye_Can(Battery):
                     logger.debug("self.init_done = %d", self.init_done)
                 # bitwise status for receiving of CAN messages on PCSCAN and INTERCAN and status the INITIALISATION. Each bit represents respectively one CAN message or one init condition
                 logger.debug(
-                    "bms_check = %s, bat_check = %s, intercan_check = %s, self.init_check = %s",
+                    "messages_to_read = %d, bms_check = %s, bat_check = %s, intercan_check = %s, self.init_check = %s",
+                    messages_to_read,
                     "{:016b}".format(bms_check),
                     "{:016b}".format(bat_check),
                     "{:016b}".format(intercan_check),
