@@ -11,9 +11,14 @@
 # InternCAN by Psynosaur https://github.com/Psynosaur/esphome-deye-bms
 #
 # By asmcc@github
-# Version 0.4
+# Version 0.5
 #
 # CHANGELOG:
+# - Version 0.5 (2026-11-09):
+#   * Added autonomous InterCAN keepalive/wakeup (0x18A2FF80, DLC 1, Data [0x01]) to trigger
+#     cyclic broadcast of cell voltages (0x0400-0x0403) and min/max telemetry (0x0209) without PC software
+#   * Added multi-level safeguards: send only when intercan_available and intercan_bus are active;
+#     throttle probes to 10s if intercan_timeout is active; guarded intercan_bus init
 # - Version 0.4 (2026-11-09):
 #   * Fixed log flapping between "No CAN Message on INTERCAN received" and "received again"
 #     by decoupling INTERCAN bus timeout from non-blocking recv(0) using last_intercan_msg_time
@@ -51,6 +56,7 @@ class Deye_Can(Battery):
         self.intercan_timeout = False  # Timeout occurred on INTERCAN bus
         self.intercan_timeout_count = 0  # Counter for achieved timeouts on INTERCAN bus
         self.last_intercan_msg_time = time.time()  # Timer for last received message on INTERCAN bus
+        self.last_intercan_keepalive_time = 0.0  # Timestamp of last periodic InterCAN keepalive transmission
         self.intercan_port = ""  # INTERCAN bus interface
         self.cell_count = 1  # initial number of cells
         self.poll_interval = 1000  # polling interval to read CAN messages in milliseconds
@@ -525,6 +531,42 @@ class Deye_Can(Battery):
             # loop through all cells and set the mean voltage
             self.cells[i].voltage = round(self.cell_mid_voltage, 3)
 
+    def send_intercan_keepalive(self) -> None:
+        """
+        Send periodic wakeup/keepalive message (0x18A2FF80, DLC 1, Data [0x01])
+        to InterCAN bus to activate and maintain cyclic telemetry broadcasting
+        (cell voltages 0x0400-0x0403, min/max 0x0209) by the DEYE BMS.
+
+        Safeguards:
+        1. Immediately returns if InterCAN interface is not available (standalone PCSCAN mode).
+        2. If InterCAN is in timeout (no traffic / cable disconnected), throttle probe to 10s.
+        3. Never blocks or throws exceptions to protect PCSCAN polling loop.
+        """
+        # Guard 1: Do nothing if InterCAN interface is not configured or disabled
+        if not self.intercan_available or not self.intercan_bus:
+            return
+
+        now = time.time()
+        # Guard 2: If InterCAN has timed out (no incoming frames for >10s), probe only every 10s
+        # When traffic is active, maintain regular 1.0s keepalive
+        interval = 10.0 if self.intercan_timeout else 1.0
+
+        if (now - self.last_intercan_keepalive_time) >= interval:
+            try:
+                # 29-bit extended CAN frame: ID=0x18A2FF80, DLC=1, Data=[0x01]
+                msg = can.Message(
+                    arbitration_id=0x18A2FF80,
+                    data=[0x01],
+                    is_extended_id=True,
+                )
+                self.intercan_bus.send(msg, timeout=0.1)
+                self.last_intercan_keepalive_time = now
+            except can.CanError as e:
+                # Catch CAN hardware / buffer errors gracefully without interrupting PCSCAN
+                logger.debug(f"InterCAN keepalive send failed: {e}")
+            except Exception as e:
+                logger.debug(f"Unexpected error sending InterCAN keepalive: {e}")
+
     def read_data_deye_CAN(self):
         # read CAN data
         bms_check = 0  # value to check if all needed BMS data received over PCSCAN is available
@@ -546,7 +588,7 @@ class Deye_Can(Battery):
                 return False
             logger.debug("PCSCAN bus init done")
 
-        if self.intercan_bus is False:
+        if self.intercan_available and self.intercan_bus is False:
             logger.debug("INTERCAN bus init")
             # init INTERCAN interface
             try:
@@ -563,6 +605,9 @@ class Deye_Can(Battery):
             logger.debug("INTERCAN bus init done")
 
         try:
+            # Send keepalive / wakeup if InterCAN is available and active
+            self.send_intercan_keepalive()
+
             if ((time.time() - self.last_error_time) > self.ERROR_STATUS_TIMEOUT) and self.error_active is True:
                 self.error_active = False  # reset errors after timeout
                 logger.debug("Reseting error and warning bits after timeout")
